@@ -1,0 +1,48 @@
+# 环境变量与敏感配置
+.env
+.env.*
+!.env.example
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 虚拟环境
+.venv/
+venv/
+
+# 测试缓存
+.pytest_cache/
+.coverage
+
+# 日志文件
+logs/
+*.log
+
+# SQLite 数据库
+*.db
+*.sqlite
+*.sqlite3
+
+# IDE 配置
+.idea/
+.vscode/
+
+# ZeroAgent 本地运行数据
+.zeroagent/
+
+# 本地临时文件及开发过程截图
+scratch/
+
+# 临时文件
+*.tmp
+*.bak
+
+# 操作系统生成的文件
+.DS_Store
+Thumbs.db
+
+# SQLite 运行期间产生的辅助文件
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
