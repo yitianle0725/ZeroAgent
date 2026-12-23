@@ -16,12 +16,20 @@ from common.logger import configure_logging
 from core.agent import Agent
 from core.context import ContextBuilder
 from core.model import DeepSeekModel
+from core.prompt import SYSTEM_PROMPT
 from core.token_counter import TokenCounter
 
 from session.manager import SessionManager
 
 from memory.memory import Memory
 from memory.storage import MemoryStore
+
+from tools.calculator import CalculatorTool
+from tools.registry import ToolRegistry
+from tools.search import SearchTool
+from tools.todo import TodoTool
+from tools.todo_store import TodoStore
+from tools.weather import WeatherTool
 
 
 def main() -> None:
@@ -80,10 +88,56 @@ def main() -> None:
 
     token_counter = TokenCounter()
 
+    # ==================== 初始化工具注册管理器 ====================
+
+    # 使用现有 SQLite 数据库保存工具调用记录
+    registry = ToolRegistry(
+        db_path=db_path,
+    )
+
+    # 注册数学计算工具
+    registry.register(
+        CalculatorTool()
+    )
+
+    # 注册天气查询工具
+    registry.register(
+        WeatherTool()
+    )
+
+    # 注册待办事项工具
+    # 与 Session 共用数据库，通过 session_id 隔离数据
+    registry.register(
+        TodoTool(
+            TodoStore(db_path)
+        )
+    )
+
+    # Tavily 属于可选功能
+    # 仅在配置了 API Key 时注册联网搜索工具
+    if settings.tavily_api_key:
+
+        registry.register(
+            SearchTool(
+                api_key=settings.tavily_api_key,
+                counter=token_counter,
+            )
+        )    
+
+    # ==================== 初始化上下文构建器 ====================
+
     builder = ContextBuilder(
-        system_prompt="你是 ZeroAgent，请结合对话历史回答用户的问题。",
+
+        # 加载 Agent 静态系统提示词
+        system_prompt=SYSTEM_PROMPT,
+
+        # 复用项目统一的 Token 计算器
         token_counter=token_counter,
+
+        # 最大保留历史对话轮数
         max_turns=settings.context_max_turns,
+
+        # 单次模型请求的最大输入 Token 预算
         max_input_tokens=settings.context_max_input_tokens,
     )
 
@@ -94,6 +148,12 @@ def main() -> None:
         agent = Agent(
             model=model,
             context_builder=builder,
+
+            # 注入工具注册管理器
+            registry=registry,
+
+            # 限制单次用户请求的最大模型调用次数
+            max_steps=settings.agent_max_steps,
         )
 
         print("ZeroAgent 已启动。")
@@ -173,11 +233,16 @@ def main() -> None:
                             query=text,
                         )
 
-                    # ==================== Step 3：执行 Agent ====================
+                    # ==================== Step 3：执行 Agent Loop ====================
 
                     turn = agent.run(
                         user_input=text,
                         history=session.history,
+
+                        # 将可信的会话 ID 传入 Runtime
+                        session_id=session.session_id,
+
+                        # 注入当前会话召回记忆
                         recall=recall,
                     )
 
