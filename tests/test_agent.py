@@ -1,18 +1,24 @@
-import unittest
-from unittest.mock import Mock,patch
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
-
-from tools.calculator import CalculatorTool
-from tools.registry import ToolRegistry
+import unittest
+from unittest.mock import Mock, patch
 
 from openai.types.chat import ChatCompletionMessage
 
-from common.exception import ModelError
-
 from core.agent import Agent
-from core.context import ContextBuilder
+from core.context import ContextBuilder, Turn
+from core.message import Message
 from core.model import DeepSeekModel
 from core.token_counter import TokenCounter
+from common.exception import ModelError
+from session.manager import SessionManager
+from tools.base import ToolResult
+from tools.calculator import CalculatorTool
+from tools.registry import ToolRegistry
+from tools.search import MAX_RESULT_TOKENS, SearchTool
+
 
 
 class TestAgent(unittest.TestCase):
@@ -421,6 +427,414 @@ class TestAgent(unittest.TestCase):
 
             # 最后一批工具不能被执行
             execute.assert_not_called()
+
+    # ==================== Context 与工具联动测试 ====================
+
+    def test_tool_follow_up_after_reload(self) -> None:
+        """测试重新加载会话后的工具追问。
+
+        第一轮：
+            用户要求计算 6 × 7，得到 42。
+
+        第二轮：
+            重新加载 Session，继续追问再除以 2。
+
+        验证：
+            1. 上一轮最终问答能够正确恢复。
+            2. 上一轮临时工具消息不会进入新一轮。
+            3. 新一轮工具结果能够正确回传。
+        """
+
+        agent = self._tool_agent()
+
+        # 模拟两轮对话，共四次模型调用
+        self.model.chat.side_effect = [
+            self._calls(("c1", "6 * 7")),
+            ChatCompletionMessage(
+                role="assistant",
+                content="42",
+            ),
+            self._calls(("c2", "42 / 2")),
+            ChatCompletionMessage(
+                role="assistant",
+                content="21",
+            ),
+        ]
+
+        # 使用临时数据库，避免影响实际会话数据
+        with TemporaryDirectory() as tmp:
+
+            path = Path(tmp) / "test.sqlite3"
+
+            store = SessionManager(path)
+
+            # ==================== 第一轮对话 ====================
+
+            session = store.load("A", 1)
+
+            first = agent.run(
+                "算 6 × 7",
+                session.history,
+                session_id="A",
+            )
+
+            # 保存已经完成的完整对话
+            store.save_turn(session, first)
+
+            # ==================== 第二轮对话 ====================
+
+            # 重新创建 SessionManager，模拟重新加载会话
+            history = SessionManager(path).load(
+                "A",
+                1,
+            ).history
+
+            agent.run(
+                "再除以 2",
+                history,
+                session_id="A",
+            )
+
+        # 获取全部模型请求记录
+        requests = self.model.chat.call_args_list
+
+        # 第二轮第一次请求应只包含上一轮完整问答
+        # 不应该包含上一轮临时的工具调用消息
+        self.assertEqual(
+            requests[2].args[0],
+            [
+                {
+                    "role": "system",
+                    "content": self.builder.system_prompt,
+                },
+                {
+                    "role": "user",
+                    "content": "算 6 × 7",
+                },
+                {
+                    "role": "assistant",
+                    "content": "42",
+                },
+                {
+                    "role": "user",
+                    "content": "再除以 2",
+                },
+            ],
+        )
+
+        # 验证第二轮工具调用结果
+        result = requests[3].args[0][-1]
+
+        self.assertEqual(
+            result["tool_call_id"],
+            "c2",
+        )
+
+        self.assertEqual(
+            json.loads(result["content"])["content"],
+            "21",
+        )
+
+    def test_tool_token_boundaries(self) -> None:
+        """测试 Agent Loop 中的 Token 预算边界。
+
+        验证：
+            1. 工具 Schema 正确占用输入预算。
+            2. 工具调用结果正确占用输入预算。
+            3. 预算不足时停止后续模型请求。
+            4. 工具消息增加后优先裁剪历史对话。
+            5. 当前工具调用与执行结果保持完整。
+        """
+
+        agent = self._tool_agent()
+
+        query = "算 2 + 3"
+
+        # 模拟一次工具调用请求
+        reply = self._calls(("c1", "2 + 3"))
+
+        # 构造一轮可以被裁剪的历史对话
+        old = Turn(
+            Message("user", "旧问题"),
+            Message("assistant", "旧回答"),
+        )
+
+        # ==================== 计算基础预算 ====================
+
+        # 系统消息和当前用户输入的 Token 开销
+        base = self.builder.token_counter.count_messages([
+            Message(
+                "system",
+                self.builder.system_prompt,
+            ),
+            Message(
+                "user",
+                query,
+            ),
+        ])
+
+        # 加入工具 Schema 的 Token 开销
+        base += agent._json_tokens(
+            self.registry.schemas()
+        )
+
+        # ==================== 计算工具消息预算 ====================
+
+        # 构造与真实执行流程一致的工具返回结果
+        tool_result = ToolResult(
+            True,
+            "5",
+        )
+
+        # 计算完整 assistant + tool 消息组合的开销
+        batch = agent._json_tokens([
+            Message.from_sdk(reply).to_param(),
+            Message(
+                "tool",
+                tool_result.to_content(),
+                tool_call_id="c1",
+            ).to_param(),
+        ])
+
+        # ==================== 测试预算不足 ====================
+
+        test_cases = [
+            # 首次模型请求就差一个 Token
+            (base - 1, 0),
+
+            # 工具执行完毕后，回传结果时差一个 Token
+            (base + batch - 1, 1),
+        ]
+
+        for budget, calls in test_cases:
+
+            with self.subTest(budget=budget):
+
+                # 清除上一个子测试的调用记录
+                self.model.chat.reset_mock()
+
+                self.model.chat.return_value = reply
+
+                # 创建具有指定 Token 预算的上下文构建器
+                builder = replace(
+                    self.builder,
+                    max_input_tokens=budget,
+                )
+
+                limited = Agent(
+                    self.model,
+                    builder,
+                    registry=self.registry,
+                )
+
+                # 超出预算时应主动停止执行
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "Token",
+                ):
+                    limited.run(
+                        query,
+                        [old],
+                        session_id="A",
+                    )
+
+                # 验证没有产生额外的模型请求
+                self.assertEqual(
+                    self.model.chat.call_count,
+                    calls,
+                )
+
+        # ==================== 测试预算刚好足够 ====================
+
+        self.model.chat.reset_mock()
+
+        self.model.chat.side_effect = [
+            reply,
+            ChatCompletionMessage(
+                role="assistant",
+                content="5",
+            ),
+        ]
+
+        # 预算刚好能够容纳当前输入和工具消息
+        builder = replace(
+            self.builder,
+            max_input_tokens=base + batch,
+        )
+
+        Agent(
+            self.model,
+            builder,
+            registry=self.registry,
+        ).run(
+            query,
+            [old],
+            session_id="A",
+        )
+
+        # 获取工具执行前后的两次模型请求
+        first, second = self.model.chat.call_args_list
+
+        # 第一次请求预算充足，应保留旧历史
+        self.assertEqual(
+            first.args[0][1:3],
+            [
+                old.user.to_param(),
+                old.assistant.to_param(),
+            ],
+        )
+
+        # 第二次请求需要为工具消息腾出空间
+        messages = second.args[0]
+
+        # 旧历史应该被完整裁剪
+        self.assertEqual(
+            [m["role"] for m in messages],
+            [
+                "system",
+                "user",
+                "assistant",
+                "tool",
+            ],
+        )
+
+        # 当前用户问题仍然保留
+        self.assertEqual(
+            messages[1]["content"],
+            query,
+        )
+
+        # 工具调用与工具结果必须正确配对
+        self.assertEqual(
+            messages[2]["tool_calls"][0]["id"],
+            "c1",
+        )
+
+        self.assertEqual(
+            messages[3]["tool_call_id"],
+            "c1",
+        )
+
+    @patch("tools.search.httpx.post")
+    def test_search_in_loop(self, post: Mock) -> None:
+        """测试 Search 工具与 Agent Loop 的联动。
+
+        使用模拟 HTTP 响应，实际执行：
+            1. 工具参数校验。
+            2. 搜索请求构造。
+            3. 搜索结果解析。
+            4. 超长内容降级。
+            5. Token 预算控制。
+            6. 工具结果回传模型。
+        """
+
+        agent = self._tool_agent()
+
+        # 注册真实的 SearchTool
+        # HTTP 请求已经被 Mock，不需要真实 API Key
+        self.registry.register(
+            SearchTool(
+                "offline",
+                self.builder.token_counter,
+            )
+        )
+
+        url = "https://example.org/guide"
+
+        # ==================== 模拟 Tavily 响应 ====================
+
+        post.return_value.status_code = 200
+
+        # 构造一条超过搜索工具 Token 上限的结果
+        post.return_value.content = json.dumps({
+            "results": [
+                {
+                    "title": "测试指南",
+                    "url": url,
+                    "content": "超长片段" * 2000,
+                }
+            ],
+        }).encode()
+
+        # ==================== 模拟模型决策 ====================
+
+        self.model.chat.side_effect = [
+            ChatCompletionMessage.model_validate({
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "s1",
+                        "type": "function",
+                        "function": {
+                            "name": "search",
+                            "arguments": '{"query":"指南"}',
+                        },
+                    }
+                ],
+            }),
+            ChatCompletionMessage(
+                role="assistant",
+                content="找到指南。",
+            ),
+        ]
+
+        # 执行 Agent Loop
+        agent.run(
+            "搜索指南",
+            [],
+            session_id="A",
+        )
+
+        # ==================== 验证搜索请求 ====================
+
+        # 搜索接口只能调用一次
+        post.assert_called_once()
+
+        # 验证模型生成的查询参数正确传递
+        self.assertEqual(
+            post.call_args.kwargs["json"]["query"],
+            "指南",
+        )
+
+        # ==================== 验证工具返回结果 ====================
+
+        # 获取模型最后一次请求中的工具消息
+        result = self.model.chat.call_args.args[0][-1]
+
+        self.assertEqual(
+            result["tool_call_id"],
+            "s1",
+        )
+
+        data = json.loads(result["content"])
+
+        # 搜索执行成功
+        self.assertTrue(data["ok"])
+
+        # 超长内容降级后仍应保留来源链接和标题
+        self.assertIn(
+            url,
+            data["content"],
+        )
+
+        self.assertIn(
+            "测试指南",
+            data["content"],
+        )
+
+        # 超出预算的正文片段应被移除
+        self.assertNotIn(
+            "超长片段",
+            data["content"],
+        )
+
+        # 最终返回给模型的内容不能超过工具限制
+        self.assertLessEqual(
+            self.builder.token_counter.count_text(
+                result["content"]
+            ),
+            MAX_RESULT_TOKENS,
+        )
 
 if __name__ == "__main__":
     unittest.main()
