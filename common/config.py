@@ -52,6 +52,12 @@ class Settings:
     # 单次模型调用的最大输入 Token 预算
     context_max_input_tokens: int = 8192
 
+    # ==================== Agent Runtime 配置 ====================
+
+    # 单次用户请求允许的最大模型调用次数
+    # 防止模型持续调用工具而无法正常结束
+    agent_max_steps: int = 8
+
 
     # ==================== Tavily 搜索配置 ====================
 
@@ -236,6 +242,17 @@ def load_settings() -> Settings:
         minimum=1,
     )
 
+    # ==================== Agent Runtime 配置 ====================
+
+    # 最大模型调用次数
+    # 至少允许一次模型调用
+    agent_max_steps = _get_int(
+        values=values,
+        key="AGENT_MAX_STEPS",
+        default=8,
+        minimum=1,
+    )
+
 
     # ==================== Tavily 搜索配置 ====================
 
@@ -259,6 +276,9 @@ def load_settings() -> Settings:
         # 上下文配置
         context_max_turns=context_max_turns,
         context_max_input_tokens=context_max_input_tokens,
+
+        # Agent Runtime 配置
+        agent_max_steps=agent_max_steps,
 
         # Tavily 搜索配置
         tavily_api_key=tavily_api_key,
